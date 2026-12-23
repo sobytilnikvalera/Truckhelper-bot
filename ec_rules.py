@@ -90,21 +90,26 @@ class ECRules:
         weekly_stat = cursor.fetchone()
         if weekly_stat:
             self.weekly_driving_minutes = weekly_stat["weekly_driving_minutes"]
-            self.extended_driving_count = weekly_stat["extended_driving_count"]
             self.reduced_rest_count = weekly_stat["reduced_rest_count"]
         else:
             self.weekly_driving_minutes = 0
-            self.extended_driving_count = 0
             self.reduced_rest_count = 0
             cursor.execute("INSERT INTO weekly_stats (user_id, week_start_date) VALUES (?, ?)",
                            (self.user_id, week_start))
             conn.commit()
 
         # Calculate bi-weekly driving
-        two_weeks_ago = (datetime.date.today() - datetime.timedelta(days=14)).isoformat()
+        # Extended (>9h) days this week: one per day, however many sessions
+        cursor.execute(
+            "SELECT COUNT(DISTINCT date) FROM daily_stats WHERE user_id = ? AND date >= ? AND daily_driving_minutes > ?",
+            (self.user_id, week_start, 9 * 60))
+        self.extended_driving_count = cursor.fetchone()[0]
+
+        # Art. 6(3): current week + previous week
+        previous_week = (datetime.date.fromisoformat(week_start) - datetime.timedelta(days=7)).isoformat()
         cursor.execute(
             "SELECT COALESCE(SUM(weekly_driving_minutes), 0) as total FROM weekly_stats WHERE user_id = ? AND week_start_date >= ?",
-            (self.user_id, two_weeks_ago))
+            (self.user_id, previous_week))
         result = cursor.fetchone()
         self.bi_weekly_driving_minutes = result["total"] if result else 0
 
@@ -209,29 +214,73 @@ class ECRules:
         self.current_shift_start_time = None
         return f"✅ Смена завершена.\n⏱ Продолжительность: {self._format_timedelta(shift_duration)}.\n\n😴 Хорошего отдыха!"
 
+    def _break_state(self):
+        """Driving accumulated since the last qualifying break (Art. 7):
+        45 min at once, or at least 15 min followed by at least 30 min.
+        Returns (driven, first_part_taken, last_driving_end)."""
+        conn = self._get_db_connection()
+        rows = conn.execute(
+            "SELECT start_time, end_time FROM driving_sessions "
+            "WHERE user_id = ? AND session_type = 'driving' ORDER BY start_time DESC LIMIT 200",
+            (self.user_id,)).fetchall()
+        conn.close()
+
+        driven = datetime.timedelta(0)
+        first_part = False
+        last_end = None
+
+        def rest(gap):
+            nonlocal driven, first_part
+            if gap >= self.MIN_BREAK_AFTER_CONTINUOUS or (first_part and gap >= datetime.timedelta(minutes=30)):
+                driven, first_part = datetime.timedelta(0), False
+            elif gap >= datetime.timedelta(minutes=15):
+                first_part = True
+
+        for row in reversed(rows):
+            start = self._parse_dt(row["start_time"])
+            end = self._parse_dt(row["end_time"]) if row["end_time"] else _now()
+            if last_end:
+                rest(start - last_end)
+            driven += end - start
+            last_end = end
+
+        if last_end and not self.current_driving_start_time:
+            rest(_now() - last_end)
+        return driven, first_part, last_end
+
+    def get_continuous_driving(self):
+        return self._break_state()[0]
+
+    def _break_needed(self):
+        """Break still to be taken before driving again, or None."""
+        driven, first_part, last_end = self._break_state()
+        if self.current_driving_start_time or driven < self.MAX_CONTINUOUS_DRIVING:
+            return None
+        need = datetime.timedelta(minutes=30) if first_part else self.MIN_BREAK_AFTER_CONTINUOUS
+        since = _now() - last_end
+        # A running pause of 15+ min already counts as the first part,
+        # so only a pause longer than that shortens what is left.
+        return max(need - since, datetime.timedelta(0))
+
+    def _max_today_minutes(self):
+        today_extended = 1 if self.daily_driving_minutes > 9 * 60 else 0
+        if self.extended_driving_count - today_extended < self.MAX_EXTENDED_DRIVING_PER_WEEK:
+            return self.MAX_DAILY_DRIVING_EXTENDED.total_seconds() / 60
+        return self.MAX_DAILY_DRIVING_NORMAL.total_seconds() / 60
+
     def start_driving(self):
         if not self.current_shift_start_time:
             return "⚠️ Нельзя начать вождение без активной смены. Сначала начните смену."
         if self.current_driving_start_time:
             return "⚠️ Вождение уже активно."
 
-        # Check for required break after continuous driving
-        last_driving_session = self._get_last_completed_driving_session()
-        if last_driving_session:
-            last_driving_end = self._parse_dt(last_driving_session["end_time"])
-            time_since_last_driving = _now() - last_driving_end
-            if (last_driving_session["duration"] and
-                    last_driving_session["duration"] >= self.MAX_CONTINUOUS_DRIVING.total_seconds() / 60 and
-                    time_since_last_driving < self.MIN_BREAK_AFTER_CONTINUOUS):
-                remaining_break = self.MIN_BREAK_AFTER_CONTINUOUS - time_since_last_driving
-                return f"⚠️ Необходимо отдохнуть ещё {self._format_timedelta(remaining_break)} перед началом вождения."
+        # Check for required break after accumulated driving
+        needed = self._break_needed()
+        if needed:
+            return f"⚠️ Необходимо отдохнуть ещё {self._format_timedelta(needed)} перед началом вождения."
 
         # Check daily driving limit (considering weekly 2x10h allowance)
-        daily_limit_minutes = self.MAX_DAILY_DRIVING_NORMAL.total_seconds() / 60
-        if self.extended_driving_count < self.MAX_EXTENDED_DRIVING_PER_WEEK:
-            max_today = self.MAX_DAILY_DRIVING_EXTENDED.total_seconds() / 60
-        else:
-            max_today = daily_limit_minutes
+        max_today = self._max_today_minutes()
 
         if self.daily_driving_minutes >= max_today:
             return f"🛑 Достигнут дневной лимит вождения ({int(max_today / 60)}ч). Необходим отдых."
@@ -271,17 +320,6 @@ class ECRules:
 
         self._update_driving_stats(duration_minutes)
 
-        # Check if this session used extended (10h) driving
-        if self.daily_driving_minutes > self.MAX_DAILY_DRIVING_NORMAL.total_seconds() / 60:
-            conn = self._get_db_connection()
-            cursor = conn.cursor()
-            week_start = self._get_week_start()
-            cursor.execute(
-                "UPDATE weekly_stats SET extended_driving_count = extended_driving_count + 1 WHERE user_id = ? AND week_start_date = ? AND extended_driving_count < ?",
-                (self.user_id, week_start, self.MAX_EXTENDED_DRIVING_PER_WEEK))
-            conn.commit()
-            conn.close()
-
         self.current_driving_start_time = None
 
         # Build response with warnings
@@ -296,11 +334,7 @@ class ECRules:
 
     def _get_remaining_daily_driving(self):
         """Returns remaining daily driving in minutes."""
-        if self.extended_driving_count < self.MAX_EXTENDED_DRIVING_PER_WEEK:
-            max_today = self.MAX_DAILY_DRIVING_EXTENDED.total_seconds() / 60
-        else:
-            max_today = self.MAX_DAILY_DRIVING_NORMAL.total_seconds() / 60
-        return max(0, max_today - self.daily_driving_minutes)
+        return max(0, self._max_today_minutes() - self.daily_driving_minutes)
 
     def _get_last_completed_driving_session(self):
         conn = self._get_db_connection()
@@ -330,29 +364,22 @@ class ECRules:
 
     def _get_remaining_continuous_driving(self):
         if self.current_driving_start_time:
-            continuous_driving = _now() - self.current_driving_start_time
-            remaining = self.MAX_CONTINUOUS_DRIVING - continuous_driving
+            remaining = self.MAX_CONTINUOUS_DRIVING - self.get_continuous_driving()
             if remaining.total_seconds() < 0:
                 return "🛑 Превышено! Требуется пауза 45 минут!"
             return self._format_timedelta(remaining)
         return "Не в режиме вождения."
 
     def _get_required_break_time(self):
-        last_driving_session = self._get_last_completed_driving_session()
-        if last_driving_session:
-            last_driving_end = self._parse_dt(last_driving_session["end_time"])
-            time_since_last_driving = _now() - last_driving_end
-            if (last_driving_session["duration"] and
-                    last_driving_session["duration"] >= self.MAX_CONTINUOUS_DRIVING.total_seconds() / 60 and
-                    time_since_last_driving < self.MIN_BREAK_AFTER_CONTINUOUS):
-                remaining_break = self.MIN_BREAK_AFTER_CONTINUOUS - time_since_last_driving
-                return f"Необходимо ещё {self._format_timedelta(remaining_break)}."
+        needed = self._break_needed()
+        if needed:
+            return f"Необходимо ещё {self._format_timedelta(needed)}."
         return "Перерыв не требуется."
 
     def _get_daily_driving_limit_status(self):
         remaining = self._get_remaining_daily_driving()
         if remaining > 0:
-            can_extend = self.extended_driving_count < self.MAX_EXTENDED_DRIVING_PER_WEEK
+            can_extend = self._max_today_minutes() > 9 * 60
             if can_extend and self.daily_driving_minutes < self.MAX_DAILY_DRIVING_NORMAL.total_seconds() / 60:
                 return f"Осталось: {self._format_timedelta(datetime.timedelta(minutes=remaining))} (можно продлить до 10ч)"
             else:

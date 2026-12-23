@@ -1420,7 +1420,7 @@ async def _show_driving_active(query, ec_rules):
 
     # Calculate remaining continuous driving
     max_continuous = 4.5 * 3600  # 4h30m in seconds
-    remaining_seconds = max_continuous - driving_duration.total_seconds()
+    remaining_seconds = max_continuous - ec_rules.get_continuous_driving().total_seconds()
     remaining_str = format_seconds(max(0, int(remaining_seconds)))
 
     # Shift window check
@@ -1473,7 +1473,7 @@ def _schedule_driving_reminders(context, user_id, ec_rules):
     now = datetime.now(TZ)
     if driving_start and driving_start.tzinfo is None:
         driving_start = driving_start.replace(tzinfo=TZ)
-    elapsed = (now - driving_start).total_seconds()
+    elapsed = ec_rules.get_continuous_driving().total_seconds()  # includes earlier sessions
     max_driving = 4.5 * 3600  # 4h30m
 
     # 30 min before (at 4h mark)
@@ -1641,6 +1641,10 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     (new_start.isoformat(), new_end.isoformat(), duration_minutes, user_id))
                 conn.commit()
                 conn.close()
+
+                # Driving is over: drop pending break reminders
+                for job in context.job_queue.get_jobs_by_name(str(user_id)):
+                    job.schedule_removal()
 
                 # Update daily stats
                 ec_rules = ECRules(user_id)
