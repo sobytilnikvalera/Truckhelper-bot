@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import sqlite3
@@ -32,7 +33,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 from ec_rules import ECRules
-from parking_search import ParkingSearch
+from parking_search import ParkingSearch, ParkingSearchError
 from database_setup import setup_database
 
 # Enable logging
@@ -1553,56 +1554,64 @@ def _schedule_driving_reminders(context, user_id, ec_rules):
 
 # --- Location Handler ---
 
+def _format_parking_list(parkings):
+    """Text reply for the nearest parkings, with the required map credits."""
+    if not parkings:
+        return ("❌ Парковки не найдены в радиусе 50 км.\n\n"
+                "Попробуй:\n"
+                "• Отправить другую геолокацию\n"
+                "• Посмотреть на transparking.eu/map")
+    lines = ["🅿️ Парковки для грузовиков:\n"]
+    sources = set()
+    for i, parking in enumerate(parkings[:7], 1):
+        amenities = parking["amenities"]
+        icons = []
+        if amenities["shower"]:
+            icons.append("🚿")
+        if amenities["wc"]:
+            icons.append("🚻")
+        if amenities["fuel"]:
+            icons.append("⛽")
+        if amenities["restaurant"]:
+            icons.append("🍽")
+        icons_str = " " + " ".join(icons) if icons else ""
+        lines.append(f"{i}. {parking['name']} — {parking['distance']:.1f} км{icons_str}")
+        lines.append(f"   📍 {parking['maps_url']}\n")
+        sources.add(parking.get("source"))
+    if "Google Maps" in sources:
+        lines.append("Данные: Google Maps")
+    if "OpenStreetMap" in sources:
+        lines.append("© OpenStreetMap contributors")
+    lines.append("🔗 Ещё: transparking.eu/map")
+    return "\n".join(lines)
+
+
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if context.user_data.get("awaiting_location"):
-        latitude = update.message.location.latitude
-        longitude = update.message.location.longitude
-        await update.message.reply_text("🔍 Ищу парковки для грузовиков рядом...")
-
-        try:
-            parking_finder = ParkingSearch()
-            parkings = parking_finder.search_parking(latitude, longitude, radius=50000)
-
-            if parkings:
-                response_text = "🅿️ Парковки для грузовиков:\n\n"
-                for i, parking in enumerate(parkings[:7], 1):
-                    name = parking.get("name", "Без названия")
-                    lat = parking.get("latitude")
-                    lon = parking.get("longitude")
-                    distance = parking.get("distance", 0)
-
-                    amenities_str = []
-                    if parking["amenities"]["shower"]:
-                        amenities_str.append("🚿")
-                    if parking["amenities"]["wc"]:
-                        amenities_str.append("🚻")
-                    if parking["amenities"]["fuel"]:
-                        amenities_str.append("⛽")
-                    if parking["amenities"]["restaurant"]:
-                        amenities_str.append("🍽")
-                    amenities_display = f" {' '.join(amenities_str)}" if amenities_str else ""
-
-                    response_text += f"{i}. {name} — {distance:.1f} км{amenities_display}\n"
-                    response_text += f"   📍 https://www.google.com/maps?q={lat},{lon}\n\n"
-
-                response_text += "🔗 Ещё: transparking.eu/map"
-                await update.message.reply_text(response_text)
-            else:
-                await update.message.reply_text(
-                    "❌ Парковки не найдены в радиусе 50 км.\n\n"
-                    "Попробуй:\n"
-                    "• Отправить другую геолокацию\n"
-                    "• Посмотреть на transparking.eu/map")
-        except Exception as e:
-            logger.error(f"Parking search error: {e}")
-            await update.message.reply_text("⚠️ Ошибка при поиске. Попробуй позже.")
-
-        context.user_data["awaiting_location"] = False
-        await update.message.reply_text(MAIN_MENU_TEXT, reply_markup=get_main_menu_keyboard())
-    else:
+    if not context.user_data.get("awaiting_location"):
         await update.message.reply_text(
             "Используй кнопку '🅿️ Поиск парковки' в меню.",
             reply_markup=get_main_menu_keyboard())
+        return
+
+    context.user_data["awaiting_location"] = False
+    latitude = update.message.location.latitude
+    longitude = update.message.location.longitude
+    await update.message.reply_text("🔍 Ищу парковки для грузовиков рядом...")
+
+    try:
+        # Runs in a worker thread so the bot keeps answering other users meanwhile.
+        parkings = await asyncio.to_thread(
+            ParkingSearch().search_parking, latitude, longitude, 50000)
+        await update.message.reply_text(_format_parking_list(parkings))
+    except ParkingSearchError as e:
+        logger.warning(f"Parking search unavailable: {e}")
+        await update.message.reply_text(
+            "⚠️ Сервисы карт сейчас не отвечают. Попробуй через минуту.")
+    except Exception as e:
+        logger.error(f"Parking search error: {e}")
+        await update.message.reply_text("⚠️ Ошибка при поиске. Попробуй позже.")
+
+    await update.message.reply_text(MAIN_MENU_TEXT, reply_markup=get_main_menu_keyboard())
 
 
 # --- Text Input Handler ---
